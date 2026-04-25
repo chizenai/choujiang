@@ -1,4 +1,5 @@
 import sys
+from datetime import datetime
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QMessageBox, QComboBox,
@@ -22,6 +23,11 @@ class UserWindow(QMainWindow):
         self.drawing = False
         self.draw_timer = QTimer()
         self.draw_timer.timeout.connect(self.update_draw_animation)
+        
+        # 分页相关变量
+        self.user_current_page = 1
+        self.user_total_pages = 1
+        self.user_page_size = 30
         
         self.setWindowTitle("活动抽奖系统 - 用户端")
         self.setMinimumSize(1000, 700)
@@ -257,6 +263,27 @@ class UserWindow(QMainWindow):
         self.records_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         records_layout.addWidget(self.records_table)
         
+        # 分页控件
+        pagination_layout = QHBoxLayout()
+        
+        self.user_prev_page_button = QPushButton("上一页")
+        self.user_prev_page_button.setMinimumHeight(30)
+        self.user_prev_page_button.clicked.connect(self.user_prev_page)
+        pagination_layout.addWidget(self.user_prev_page_button)
+        
+        self.user_page_info_label = QLabel("第 1 页 / 共 1 页")
+        self.user_page_info_label.setFont(QFont("Microsoft YaHei", 11))
+        pagination_layout.addWidget(self.user_page_info_label)
+        
+        self.user_next_page_button = QPushButton("下一页")
+        self.user_next_page_button.setMinimumHeight(30)
+        self.user_next_page_button.clicked.connect(self.user_next_page)
+        pagination_layout.addWidget(self.user_next_page_button)
+        
+        pagination_layout.addStretch()
+        
+        records_layout.addLayout(pagination_layout)
+        
         layout.addWidget(records_group)
         
         return page
@@ -307,16 +334,29 @@ class UserWindow(QMainWindow):
     def refresh_events(self):
         self.event_combo.clear()
         
-        # 获取当前活动的活动
-        active_events = db.get_active_events()
+        # 获取用户端可见的活动（包括进行中和即将开始）
+        visible_events = db.get_visible_events()
         
-        if not active_events:
+        if not visible_events:
             self.event_combo.addItem("暂无可用活动", None)
             self.draw_button.setEnabled(False)
             return
         
-        for event in active_events:
-            self.event_combo.addItem(f"{event['name']} ({event['start_time']} - {event['end_time']})", event['id'])
+        # 状态映射
+        status_labels = {
+            'active': '进行中',
+            'upcoming': '即将开始',
+            'ended': '已结束',
+            'pending': '待开始'
+        }
+        
+        for event in visible_events:
+            display_status = event.get('display_status', event.get('status', 'pending'))
+            status_label = status_labels.get(display_status, display_status)
+            self.event_combo.addItem(
+                f"{event['name']} [{status_label}] ({event['start_time']} - {event['end_time']})",
+                event['id']
+            )
         
         self.event_combo.setCurrentIndex(0)
     
@@ -332,9 +372,36 @@ class UserWindow(QMainWindow):
         # 获取活动详情
         event = db.get_event_by_id(event_id)
         if event:
+            # 计算显示状态
+            display_status = db.get_event_display_status(event)
+            
+            # 状态映射
+            status_labels = {
+                'active': '进行中',
+                'upcoming': '即将开始',
+                'ended': '已结束',
+                'pending': '待开始'
+            }
+            
+            status_label = status_labels.get(display_status, display_status)
+            
             detail_text = f"活动名称：{event['name']}\n"
             detail_text += f"活动时间：{event['start_time']} 至 {event['end_time']}\n"
-            detail_text += f"活动状态：{event['status']}\n"
+            detail_text += f"活动状态：{status_label}\n"
+            
+            if display_status == 'upcoming':
+                try:
+                    start_time = datetime.strptime(event['start_time'], '%Y-%m-%d %H:%M:%S')
+                    now = datetime.now()
+                    days_left = (start_time - now).days
+                    hours_left = int((start_time - now).total_seconds() / 3600)
+                    if days_left > 0:
+                        detail_text += f"距离开始还有：{days_left} 天\n"
+                    else:
+                        detail_text += f"距离开始还有：{hours_left} 小时\n"
+                except:
+                    pass
+            
             if event['description']:
                 detail_text += f"活动描述：{event['description']}"
             self.event_detail_label.setText(detail_text)
@@ -342,17 +409,28 @@ class UserWindow(QMainWindow):
         # 刷新奖品列表
         self.refresh_prizes(event_id)
         
-        # 检查用户是否已经参与过该活动
-        if self.current_user:
+        # 检查活动状态和用户参与情况
+        if self.current_user and event:
+            display_status = db.get_event_display_status(event)
+            
+            # 检查用户是否已经参与过该活动
             records = db.get_user_lottery_records(self.current_user['id'])
             has_participated = any(r['event_id'] == event_id for r in records)
             
             if has_participated:
                 self.draw_button.setEnabled(False)
                 self.draw_button.setText("您已参与过该活动")
-            else:
+            elif display_status == 'upcoming':
+                # 即将开始的活动，禁止抽奖
+                self.draw_button.setEnabled(False)
+                self.draw_button.setText("活动尚未开始")
+            elif display_status == 'active':
+                # 进行中的活动，可以抽奖
                 self.draw_button.setEnabled(True)
                 self.draw_button.setText("🎲 开始抽奖 🎲")
+            else:
+                self.draw_button.setEnabled(False)
+                self.draw_button.setText("活动已结束")
         else:
             self.draw_button.setEnabled(False)
     
@@ -379,7 +457,10 @@ class UserWindow(QMainWindow):
         if not self.current_user:
             return
         
-        records = db.get_user_lottery_records(self.current_user['id'])
+        # 使用分页查询
+        records, self.user_total_pages = db.get_user_lottery_records_paginated(
+            self.current_user['id'], self.user_current_page, self.user_page_size
+        )
         
         self.records_table.setRowCount(len(records))
         
@@ -397,6 +478,29 @@ class UserWindow(QMainWindow):
                 item = self.records_table.item(i, j)
                 if item:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        # 更新分页信息
+        self.update_user_pagination_info()
+    
+    def update_user_pagination_info(self):
+        """更新用户端分页信息显示"""
+        self.user_page_info_label.setText(f"第 {self.user_current_page} 页 / 共 {self.user_total_pages} 页")
+        
+        # 更新按钮状态
+        self.user_prev_page_button.setEnabled(self.user_current_page > 1)
+        self.user_next_page_button.setEnabled(self.user_current_page < self.user_total_pages)
+    
+    def user_prev_page(self):
+        """用户端上一页"""
+        if self.user_current_page > 1:
+            self.user_current_page -= 1
+            self.refresh_records()
+    
+    def user_next_page(self):
+        """用户端下一页"""
+        if self.user_current_page < self.user_total_pages:
+            self.user_current_page += 1
+            self.refresh_records()
     
     def start_draw(self):
         if self.drawing:

@@ -13,7 +13,7 @@ from styles import (
     SUCCESS_BUTTON_STYLE, DANGER_BUTTON_STYLE, WARNING_BUTTON_STYLE
 )
 from database import db
-from export_utils import export_to_excel, export_to_csv
+from export_utils import export_to_excel, export_to_csv, import_users_from_file
 
 class AdminWindow(QMainWindow):
     go_back_signal = pyqtSignal()
@@ -485,6 +485,27 @@ class AdminWindow(QMainWindow):
         # 操作按钮
         action_layout = QHBoxLayout()
         
+        import_user_button = QPushButton("📥 批量导入用户")
+        import_user_button.setMinimumHeight(40)
+        import_user_button.setStyleSheet("""
+            QPushButton {
+                background-color: #67C23A;
+                color: white;
+                border: none;
+                border-radius: 6px;
+                padding: 8px 16px;
+                font-size: 14px;
+            }
+            QPushButton:hover {
+                background-color: #85ce61;
+            }
+            QPushButton:pressed {
+                background-color: #5daf34;
+            }
+        """)
+        import_user_button.clicked.connect(self.import_users)
+        action_layout.addWidget(import_user_button)
+        
         refresh_user_button = QPushButton("🔄 刷新列表")
         refresh_user_button.clicked.connect(self.refresh_users)
         action_layout.addWidget(refresh_user_button)
@@ -566,7 +587,46 @@ class AdminWindow(QMainWindow):
         self.records_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         list_layout.addWidget(self.records_table)
         
+        # 分页控件
+        pagination_layout = QHBoxLayout()
+        
+        self.prev_page_button = QPushButton("上一页")
+        self.prev_page_button.setMinimumHeight(35)
+        self.prev_page_button.clicked.connect(self.prev_page)
+        pagination_layout.addWidget(self.prev_page_button)
+        
+        self.page_info_label = QLabel("第 1 页 / 共 1 页")
+        self.page_info_label.setFont(QFont("Microsoft YaHei", 12))
+        pagination_layout.addWidget(self.page_info_label)
+        
+        self.next_page_button = QPushButton("下一页")
+        self.next_page_button.setMinimumHeight(35)
+        self.next_page_button.clicked.connect(self.next_page)
+        pagination_layout.addWidget(self.next_page_button)
+        
+        pagination_layout.addSpacing(20)
+        
+        page_size_label = QLabel("每页显示：")
+        page_size_label.setFont(QFont("Microsoft YaHei", 12))
+        pagination_layout.addWidget(page_size_label)
+        
+        self.page_size_combo = QComboBox()
+        self.page_size_combo.addItems(["20", "30", "40", "50"])
+        self.page_size_combo.setCurrentText("30")
+        self.page_size_combo.setMinimumWidth(80)
+        self.page_size_combo.setMinimumHeight(35)
+        self.page_size_combo.currentIndexChanged.connect(self.on_page_size_changed)
+        pagination_layout.addWidget(self.page_size_combo)
+        
+        pagination_layout.addStretch()
+        
+        list_layout.addLayout(pagination_layout)
+        
         layout.addWidget(list_group)
+        
+        # 初始化分页变量
+        self.current_page = 1
+        self.total_pages = 1
         
         # 初始刷新
         self.refresh_record_events()
@@ -698,14 +758,26 @@ class AdminWindow(QMainWindow):
     def refresh_events(self):
         events = db.get_all_events()
         
+        # 状态映射
+        status_labels = {
+            'active': '进行中',
+            'upcoming': '即将开始',
+            'ended': '已结束',
+            'pending': '待开始'
+        }
+        
         self.events_table.setRowCount(len(events))
         
         for i, event in enumerate(events):
+            # 计算显示状态
+            display_status = db.get_event_display_status(event)
+            status_label = status_labels.get(display_status, event['status'])
+            
             self.events_table.setItem(i, 0, QTableWidgetItem(str(event['id'])))
             self.events_table.setItem(i, 1, QTableWidgetItem(event['name']))
             self.events_table.setItem(i, 2, QTableWidgetItem(event['start_time']))
             self.events_table.setItem(i, 3, QTableWidgetItem(event['end_time']))
-            self.events_table.setItem(i, 4, QTableWidgetItem(event['status']))
+            self.events_table.setItem(i, 4, QTableWidgetItem(status_label))
             self.events_table.setItem(i, 5, QTableWidgetItem(event['created_at']))
         
         # 设置表格样式
@@ -934,6 +1006,63 @@ class AdminWindow(QMainWindow):
         else:
             QMessageBox.critical(self, "错误", "用户ID已存在！")
     
+    def import_users(self):
+        """批量导入用户"""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "选择文件", "",
+            "Excel/CSV 文件 (*.xlsx *.xls *.csv);;Excel 文件 (*.xlsx *.xls);;CSV 文件 (*.csv)"
+        )
+        
+        if not file_path:
+            return
+        
+        # 导入用户数据
+        users, errors = import_users_from_file(file_path)
+        
+        if errors and not users:
+            # 只有错误，没有成功导入的用户
+            error_msg = "\n".join(errors[:10])
+            if len(errors) > 10:
+                error_msg += f"\n... 还有 {len(errors) - 10} 个错误"
+            QMessageBox.critical(self, "导入失败", f"导入文件时出错：\n{error_msg}")
+            return
+        
+        # 处理导入
+        success_count = 0
+        duplicate_count = 0
+        new_errors = []
+        
+        for user in users:
+            if db.add_user(
+                user['user_id'],
+                user['name'],
+                user.get('phone', ''),
+                user.get('department', '')
+            ):
+                success_count += 1
+            else:
+                duplicate_count += 1
+        
+        # 显示结果
+        result_msg = f"导入完成！\n\n"
+        result_msg += f"成功导入：{success_count} 个用户\n"
+        if duplicate_count > 0:
+            result_msg += f"用户ID已存在（跳过）：{duplicate_count} 个\n"
+        if errors:
+            result_msg += f"数据错误（跳过）：{len(errors)} 行\n"
+        
+        if errors:
+            result_msg += f"\n错误详情（前10条）：\n"
+            result_msg += "\n".join(errors[:10])
+            if len(errors) > 10:
+                result_msg += f"\n... 还有 {len(errors) - 10} 个错误"
+        
+        if success_count > 0:
+            QMessageBox.information(self, "导入成功", result_msg)
+            self.refresh_users()
+        else:
+            QMessageBox.warning(self, "导入完成", result_msg)
+    
     # ==================== 抽奖记录方法 ====================
     def refresh_record_events(self):
         self.record_event_combo.clear()
@@ -948,14 +1077,24 @@ class AdminWindow(QMainWindow):
     
     def refresh_records(self):
         event_id = self.record_event_combo.currentData()
+        page_size = int(self.page_size_combo.currentText())
         
-        records = db.get_lottery_records(event_id)
+        # 使用分页查询
+        records, self.total_pages = db.get_lottery_records_paginated(
+            event_id, self.current_page, page_size
+        )
+        
+        # 获取总数用于统计
+        total_count = db.get_lottery_records_count(event_id)
         
         self.records_table.setRowCount(len(records))
         
         # 更新统计
-        total_draws = len(records)
-        total_winners = sum(1 for r in records if r.get('is_winner'))
+        total_draws = total_count
+        total_winners = 0
+        if total_count > 0:
+            all_records = db.get_lottery_records(event_id)
+            total_winners = sum(1 for r in all_records if r.get('is_winner'))
         
         self.total_draws_label.setText(f"总抽奖次数：{total_draws}")
         self.total_winners_label.setText(f"中奖人数：{total_winners}")
@@ -977,6 +1116,34 @@ class AdminWindow(QMainWindow):
                 item = self.records_table.item(i, j)
                 if item:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        # 更新分页信息
+        self.update_pagination_info()
+    
+    def update_pagination_info(self):
+        """更新分页信息显示"""
+        self.page_info_label.setText(f"第 {self.current_page} 页 / 共 {self.total_pages} 页")
+        
+        # 更新按钮状态
+        self.prev_page_button.setEnabled(self.current_page > 1)
+        self.next_page_button.setEnabled(self.current_page < self.total_pages)
+    
+    def prev_page(self):
+        """上一页"""
+        if self.current_page > 1:
+            self.current_page -= 1
+            self.refresh_records()
+    
+    def next_page(self):
+        """下一页"""
+        if self.current_page < self.total_pages:
+            self.current_page += 1
+            self.refresh_records()
+    
+    def on_page_size_changed(self):
+        """每页显示数量改变"""
+        self.current_page = 1
+        self.refresh_records()
     
     # ==================== 数据导出方法 ====================
     def refresh_export_events(self):
