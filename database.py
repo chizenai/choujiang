@@ -168,10 +168,9 @@ class DatabaseManager:
         cursor.execute('''
             SELECT * FROM events 
             WHERE status = 'active' 
-            AND start_time <= ? 
             AND end_time >= ?
             ORDER BY start_time
-        ''', (now, now))
+        ''', (now,))
         rows = cursor.fetchall()
         conn.close()
         return [dict(row) for row in rows]
