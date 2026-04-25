@@ -1,8 +1,17 @@
 import sqlite3
 import os
-from datetime import datetime, date
-from typing import List, Dict, Optional, Any
+import hashlib
+from datetime import datetime, date, timedelta
+from typing import List, Dict, Optional, Any, Tuple
 import random
+
+def hash_password(password: str) -> str:
+    """使用 SHA-256 哈希加密密码"""
+    return hashlib.sha256(password.encode('utf-8')).hexdigest()
+
+def verify_password(password: str, hashed_password: str) -> bool:
+    """验证密码是否匹配"""
+    return hash_password(password) == hashed_password
 
 class DatabaseManager:
     def __init__(self, db_path: str = "lottery.db"):
@@ -84,11 +93,12 @@ class DatabaseManager:
             )
         ''')
         
-        # 插入默认管理员
+        # 插入默认管理员（密码使用 SHA-256 哈希存储）
+        default_password_hash = hash_password('admin123')
         cursor.execute('''
             INSERT OR IGNORE INTO admins (username, password, name, phone)
-            VALUES ('admin', 'admin123', '系统管理员', '13800138000')
-        ''')
+            VALUES ('admin', ?, '系统管理员', '13800138000')
+        ''', (default_password_hash,))
         
         conn.commit()
         conn.close()
@@ -161,19 +171,84 @@ class DatabaseManager:
         conn.close()
         return [dict(row) for row in rows]
     
+    def get_event_display_status(self, event: Dict[str, Any]) -> str:
+        """
+        获取活动的显示状态，根据时间自动计算：
+        - ended: 已结束
+        - active: 进行中
+        - upcoming: 即将开始（开始前7天内）
+        - pending: 待开始（超过7天后才开始）
+        """
+        now = datetime.now()
+        
+        try:
+            start_time = datetime.strptime(event['start_time'], '%Y-%m-%d %H:%M:%S')
+            end_time = datetime.strptime(event['end_time'], '%Y-%m-%d %H:%M:%S')
+        except (ValueError, TypeError):
+            return event.get('status', 'pending')
+        
+        if now > end_time:
+            return 'ended'
+        elif start_time <= now <= end_time:
+            return 'active'
+        else:
+            days_until_start = (start_time - now).days
+            if days_until_start <= 7:
+                return 'upcoming'
+            else:
+                return 'pending'
+    
+    def get_visible_events(self) -> List[Dict[str, Any]]:
+        """
+        获取用户端可见的活动：
+        1. 进行中的活动（status=active 且在时间范围内）
+        2. 即将开始的活动（开始前7天内，status=active）
+        """
+        conn = self.get_connection()
+        cursor = conn.cursor()
+        now = datetime.now()
+        now_str = now.strftime('%Y-%m-%d %H:%M:%S')
+        seven_days_later = (now + timedelta(days=7)).strftime('%Y-%m-%d %H:%M:%S')
+        
+        cursor.execute('''
+            SELECT * FROM events 
+            WHERE status = 'active' 
+            AND start_time <= ?
+            AND end_time >= ?
+            ORDER BY start_time
+        ''', (seven_days_later, now_str))
+        
+        rows = cursor.fetchall()
+        conn.close()
+        
+        events = [dict(row) for row in rows]
+        for event in events:
+            event['display_status'] = self.get_event_display_status(event)
+        
+        return events
+    
     def get_active_events(self) -> List[Dict[str, Any]]:
+        """
+        获取当前进行中的活动（向后兼容）
+        """
         conn = self.get_connection()
         cursor = conn.cursor()
         now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         cursor.execute('''
             SELECT * FROM events 
             WHERE status = 'active' 
+            AND start_time <= ?
             AND end_time >= ?
             ORDER BY start_time
-        ''', (now,))
+        ''', (now, now))
         rows = cursor.fetchall()
         conn.close()
-        return [dict(row) for row in rows]
+        
+        events = [dict(row) for row in rows]
+        for event in events:
+            event['display_status'] = self.get_event_display_status(event)
+        
+        return events
     
     def update_event_status(self, event_id: int, status: str) -> bool:
         conn = self.get_connection()
@@ -346,16 +421,180 @@ class DatabaseManager:
         conn.close()
         return [dict(row) for row in rows]
     
+    def get_lottery_records_count(self, event_id: int = None) -> int:
+        """获取抽奖记录总数"""
+        conn = self.get_connection()
+        cursor = conn.cursor()
+        
+        if event_id:
+            cursor.execute('''
+                SELECT COUNT(*) FROM lottery_records WHERE event_id = ?
+            ''', (event_id,))
+        else:
+            cursor.execute('SELECT COUNT(*) FROM lottery_records')
+        
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
+    
+    def get_lottery_records_paginated(self, event_id: int = None, page: int = 1, page_size: int = 30) -> Tuple[List[Dict[str, Any]], int]:
+        """
+        分页获取抽奖记录
+        
+        参数:
+            event_id: 活动ID（None表示全部）
+            page: 页码（从1开始）
+            page_size: 每页数量（默认30条，范围20-50）
+        
+        返回:
+            (记录列表, 总页数)
+        """
+        page_size = max(20, min(page_size, 50))
+        offset = (page - 1) * page_size
+        
+        total_count = self.get_lottery_records_count(event_id)
+        total_pages = (total_count + page_size - 1) // page_size if total_count > 0 else 1
+        
+        conn = self.get_connection()
+        cursor = conn.cursor()
+        
+        if event_id:
+            cursor.execute('''
+                SELECT lr.*, u.name as user_name, u.user_id, p.name as prize_name, p.level
+                FROM lottery_records lr
+                LEFT JOIN users u ON lr.user_id = u.id
+                LEFT JOIN prizes p ON lr.prize_id = p.id
+                WHERE lr.event_id = ?
+                ORDER BY lr.draw_time DESC
+                LIMIT ? OFFSET ?
+            ''', (event_id, page_size, offset))
+        else:
+            cursor.execute('''
+                SELECT lr.*, u.name as user_name, u.user_id, p.name as prize_name, p.level
+                FROM lottery_records lr
+                LEFT JOIN users u ON lr.user_id = u.id
+                LEFT JOIN prizes p ON lr.prize_id = p.id
+                ORDER BY lr.draw_time DESC
+                LIMIT ? OFFSET ?
+            ''', (page_size, offset))
+        
+        rows = cursor.fetchall()
+        conn.close()
+        
+        records = [dict(row) for row in rows]
+        return records, total_pages
+    
+    def get_user_lottery_records_count(self, user_id: int) -> int:
+        """获取用户抽奖记录总数"""
+        conn = self.get_connection()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT COUNT(*) FROM lottery_records WHERE user_id = ?
+        ''', (user_id,))
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count
+    
+    def get_user_lottery_records_paginated(self, user_id: int, page: int = 1, page_size: int = 30) -> Tuple[List[Dict[str, Any]], int]:
+        """
+        分页获取用户抽奖记录
+        
+        参数:
+            user_id: 用户ID
+            page: 页码（从1开始）
+            page_size: 每页数量（默认30条，范围20-50）
+        
+        返回:
+            (记录列表, 总页数)
+        """
+        page_size = max(20, min(page_size, 50))
+        offset = (page - 1) * page_size
+        
+        total_count = self.get_user_lottery_records_count(user_id)
+        total_pages = (total_count + page_size - 1) // page_size if total_count > 0 else 1
+        
+        conn = self.get_connection()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT lr.*, e.name as event_name, p.name as prize_name, p.level
+            FROM lottery_records lr
+            LEFT JOIN events e ON lr.event_id = e.id
+            LEFT JOIN prizes p ON lr.prize_id = p.id
+            WHERE lr.user_id = ?
+            ORDER BY lr.draw_time DESC
+            LIMIT ? OFFSET ?
+        ''', (user_id, page_size, offset))
+        
+        rows = cursor.fetchall()
+        conn.close()
+        
+        records = [dict(row) for row in rows]
+        return records, total_pages
+    
     # 管理员相关操作
     def verify_admin(self, username: str, password: str) -> Optional[Dict[str, Any]]:
         conn = self.get_connection()
         cursor = conn.cursor()
         cursor.execute('''
-            SELECT * FROM admins WHERE username = ? AND password = ?
-        ''', (username, password))
+            SELECT * FROM admins WHERE username = ?
+        ''', (username,))
         row = cursor.fetchone()
+        
+        if row:
+            admin = dict(row)
+            stored_password = admin['password']
+            
+            # 首先检查是否是哈希密码（SHA-256 哈希长度为64字符）
+            if len(stored_password) == 64:
+                # 新的哈希密码验证
+                if verify_password(password, stored_password):
+                    conn.close()
+                    return admin
+            else:
+                # 旧的明文密码验证（向后兼容）
+                if password == stored_password:
+                    # 验证成功，自动迁移为哈希密码
+                    hashed_password = hash_password(password)
+                    cursor.execute('''
+                        UPDATE admins SET password = ? WHERE id = ?
+                    ''', (hashed_password, admin['id']))
+                    conn.commit()
+                    # 更新返回的密码为哈希值
+                    admin['password'] = hashed_password
+                    conn.close()
+                    return admin
+        
         conn.close()
-        return dict(row) if row else None
+        return None
+    
+    def add_admin(self, username: str, password: str, name: str, phone: str = "") -> bool:
+        """添加新管理员（密码自动哈希）"""
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            hashed_password = hash_password(password)
+            cursor.execute('''
+                INSERT INTO admins (username, password, name, phone)
+                VALUES (?, ?, ?, ?)
+            ''', (username, hashed_password, name, phone))
+            conn.commit()
+            conn.close()
+            return True
+        except sqlite3.IntegrityError:
+            return False
+    
+    def update_admin_password(self, admin_id: int, new_password: str) -> bool:
+        """更新管理员密码（自动哈希）"""
+        conn = self.get_connection()
+        cursor = conn.cursor()
+        hashed_password = hash_password(new_password)
+        cursor.execute('''
+            UPDATE admins SET password = ? WHERE id = ?
+        ''', (hashed_password, admin_id))
+        conn.commit()
+        affected = cursor.rowcount > 0
+        conn.close()
+        return affected
     
     def get_admin_by_id(self, admin_id: int) -> Optional[Dict[str, Any]]:
         conn = self.get_connection()
