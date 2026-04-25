@@ -768,8 +768,11 @@ class AdminWindow(QMainWindow):
             return
         
         if db.update_event_status(self.current_event, 'active'):
-            QMessageBox.information(self, "成功", "活动已启动！")
+            QMessageBox.information(self, "成功", "活动已启动！\n\n提示：活动启动后，用户端才能看到并参与该活动。")
             self.refresh_events()
+            self.refresh_prize_events()
+            self.refresh_record_events()
+            self.refresh_export_events()
         else:
             QMessageBox.critical(self, "错误", "启动活动失败！")
     
@@ -781,6 +784,9 @@ class AdminWindow(QMainWindow):
         if db.update_event_status(self.current_event, 'ended'):
             QMessageBox.information(self, "成功", "活动已停止！")
             self.refresh_events()
+            self.refresh_prize_events()
+            self.refresh_record_events()
+            self.refresh_export_events()
         else:
             QMessageBox.critical(self, "错误", "停止活动失败！")
     

@@ -52,24 +52,10 @@ QComboBox {
     border-radius: 6px;
     background-color: white;
     font-size: 14px;
-    padding-right: 20px;
 }
 
 QComboBox:focus {
     border-color: #409EFF;
-}
-
-QComboBox::drop-down {
-    border: none;
-    width: 30px;
-}
-
-QComboBox::down-arrow {
-    image: none;
-    border-left: 5px solid transparent;
-    border-right: 5px solid transparent;
-    border-top: 6px solid #606266;
-    margin-right: 10px;
 }
 
 QLabel {
